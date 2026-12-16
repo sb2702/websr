@@ -20,7 +20,8 @@ export default class WebSRRenderer {
     private isTiling;
     private calculateTileGrid;
     private materializeInput;
-    render(source?: MediaSource, onTileProgress?: (done: number, total: number) => void): Promise<void>;
+    render(source?: MediaSource, onTileProgress?: (done: number, total: number) => void, output?: GPUTexture): Promise<void>;
+    private checkOutput;
     private resampleIfNeeded;
     private resampler;
     private renderSingle;

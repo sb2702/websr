@@ -4,6 +4,9 @@ import {DisplayScale} from "./networks/network_list";
 // Compute precision for networks that support f16 (see WebGPUContext.useF16).
 export type Precision = 'auto' | 'f32' | 'f16';
 
+// Formats WebSR can write its result in: the canvas formats WebGPU supports.
+export type OutputFormat = 'bgra8unorm' | 'rgba8unorm' | 'rgba16float';
+
 
 interface TextureOptions {
     width?: number,
@@ -37,6 +40,15 @@ export default class WebGPUContext {
     bufferUsage: number;
     scale: DisplayScale;
     precision: Precision;
+    // Format of the canvas, of a caller's output texture, and of the textures between the
+    // network and either of them.
+    outputFormat: OutputFormat;
+
+    // Format of the textures source pixels are copied into. 16-bit output needs 16-bit input:
+    // rgba8unorm would round the source and clip values outside 0-1 (wide gamut, HDR).
+    get inputFormat(): GPUTextureFormat {
+        return this.outputFormat === 'rgba16float' ? 'rgba16float' : 'rgba8unorm';
+    }
 
     // Resolution each network pass runs at (one tile, including padding, when tiling).
     // Kept as `resolution` for backwards compatibility with code written against <= 0.0.16.
@@ -45,10 +57,11 @@ export default class WebGPUContext {
     }
 
 
-    constructor(device: GPUDevice, processResolution: Resolution, canvasResolution: Resolution, canvas: HTMLCanvasElement, scale: DisplayScale, debug?: boolean, outputResolution?: Resolution, precision?: Precision) {
+    constructor(device: GPUDevice, processResolution: Resolution, canvasResolution: Resolution, canvas: HTMLCanvasElement, scale: DisplayScale, debug?: boolean, outputResolution?: Resolution, precision?: Precision, outputFormat?: OutputFormat) {
 
         this.device = device;
         this.precision = precision ?? 'auto';
+        this.outputFormat = outputFormat ?? navigator.gpu.getPreferredCanvasFormat() as OutputFormat;
         this.canvas = canvas;
         this.processResolution = processResolution;
         this.canvasResolution = canvasResolution;
@@ -79,7 +92,7 @@ export default class WebGPUContext {
 
         this.context.configure({
             device: this.device,
-            format: navigator.gpu.getPreferredCanvasFormat(),
+            format: this.outputFormat,
             usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST
         });
 

@@ -1,4 +1,4 @@
-import WebGPUContext, {Precision} from './context'
+import WebGPUContext, {Precision, OutputFormat} from './context'
 import WebSRRenderer from "./renderer";
 import NeuralNetwork from "./networks/base_network";
 import {NetworkList, NetworkName, NetworkArchitecture, networkArchitecture, NetworkScales, NetworkBufferCounts, NetworkBytesPerPixel,
@@ -8,14 +8,15 @@ import {parseBinaryWeights, parseAnime4KWeights, parseX4VWeights, parseUNetWeigh
 import UNetCNN from "./networks/unet/unet";
 import {computeThumbnails, runGate} from "./layers/unet/calibrate";
 
-export type {Precision} from './context';
+export type {Precision, OutputFormat} from './context';
 export type {Resolution, MediaSource, GPUTier} from './utils';
 export type {NetworkName} from './networks/network_list';
 export type {BinaryWeights, Anime4KWeights, UNetWeights} from './weights';
 
 
 export interface WebSRParams {
-    canvas: HTMLCanvasElement | OffscreenCanvas,
+    // Output canvas. Can be left out if every render() passes its own output texture.
+    canvas?: HTMLCanvasElement | OffscreenCanvas,
     weights: any,
     network_name: NetworkName,
     gpu: GPUDevice,
@@ -36,7 +37,20 @@ export interface WebSRParams {
     tier?: GPUTier,
     // Compute precision for networks with an f16 path. 'auto' (default) uses f16 when the
     // device has shader-f16 (requested by WebSR.initWebGPU) and the runtime has Float16Array.
-    precision?: Precision
+    precision?: Precision,
+    // Format of the canvas / output texture. Defaults to the preferred 8-bit canvas format.
+    // 'rgba16float' keeps 16 bits per channel from source to output, without clipping values
+    // outside 0-1.
+    outputFormat?: OutputFormat
+}
+
+export interface RenderOptions {
+    // Write the result to this texture instead of the canvas. It must have the output
+    // resolution, the outputFormat, and RENDER_ATTACHMENT | COPY_DST usage (add
+    // TEXTURE_BINDING to sample it). Use a texture you created, not a canvas's current
+    // texture, which can expire while render() is running.
+    output?: GPUTexture,
+    onTileProgress?: (done: number, total: number) => void
 }
 
 
@@ -72,7 +86,7 @@ export default class WebSR {
         const arch = networkArchitecture(params.network_name);
 
         this.params = params;
-        this.canvas = params.canvas;
+        this.canvas = params.canvas ?? new OffscreenCanvas(1, 1);
         this.scale = NetworkScales[arch];
         this.debug = params.debug;
 
@@ -120,7 +134,7 @@ export default class WebSR {
         this.canvas.width = outputResolution.width;
         this.canvas.height = outputResolution.height;
 
-        this.context = new WebGPUContext(this.params.gpu, this.processResolution, this.canvasResolution, this.canvas as HTMLCanvasElement, this.scale, this.debug, outputResolution, this.params.precision);
+        this.context = new WebGPUContext(this.params.gpu, this.processResolution, this.canvasResolution, this.canvas as HTMLCanvasElement, this.scale, this.debug, outputResolution, this.params.precision, this.params.outputFormat);
         globalThis.context = this.context;
 
         const arch = networkArchitecture(this.params.network_name);
@@ -310,9 +324,14 @@ export default class WebSR {
     }
 
 
-    // Upscale one frame/image to the canvas. Re-plans automatically when the source
-    // resolution changes. onTileProgress (optional) fires as each tile completes on the GPU.
-    async render(source: MediaSource, onTileProgress?: (done: number, total: number) => void){
+    // Upscale one frame/image to the canvas, or to options.output. Re-plans automatically when
+    // the source resolution changes. onTileProgress (optional) fires as each tile completes on
+    // the GPU; it can be passed directly or in the options.
+    async render(source: MediaSource, options?: RenderOptions | RenderOptions['onTileProgress']){
+        const {output, onTileProgress} = typeof options === 'function' ? {output: undefined, onTileProgress: options} : options ?? {};
+        if(!output && !this.params.canvas) {
+            throw new Error("render() needs an output texture when WebSR has no canvas");
+        }
         if(!source) {
             throw new Error("render() requires a source parameter");
         }
@@ -333,7 +352,7 @@ export default class WebSR {
             this.pendingCalibration = undefined;
         }
 
-        await this.renderer!.render(source, onTileProgress);
+        await this.renderer!.render(source, onTileProgress, output);
     }
 
     async destroy(){

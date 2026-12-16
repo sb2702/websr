@@ -52,7 +52,7 @@ export default class WebSRRenderer{
             const intermediate = this.context.texture('upscaled_intermediate', {
                 width: intermediateW,
                 height: intermediateH,
-                format: navigator.gpu.getPreferredCanvasFormat()
+                format: this.context.outputFormat
             });
             const canvasTexture = this.context.context.getCurrentTexture();
             this.downscaleLayer = new DownscaleLayer(intermediate, canvasTexture);
@@ -155,7 +155,7 @@ export default class WebSRRenderer{
             return this.resampler().run(src, w, h, w, h);
         }
 
-        const texture = this.context.texture(targetKey, { width: w, height: h, format: 'rgba8unorm' });
+        const texture = this.context.texture(targetKey, { width: w, height: h, format: this.context.inputFormat });
 
         let source: GPUImageCopyExternalImageSource;
         if (isImageBitmap(src)) {
@@ -180,10 +180,13 @@ export default class WebSRRenderer{
     // GPU rather than racing ahead and stalling on the final flush. When no
     // callback is passed, onSubmittedWorkDone is never awaited and behaviour is
     // unchanged.
-    async render(source?: MediaSource, onTileProgress?: (done: number, total: number) => void){
+    //
+    // `output` (optional) is a caller's texture to write to instead of the canvas.
+    async render(source?: MediaSource, onTileProgress?: (done: number, total: number) => void, output?: GPUTexture){
 
         let src = source ?? this.source;
         if(!src) throw new Error("render() requires a source");
+        if(output) this.checkOutput(output);
 
         // Without external textures, video sources are copied in as ImageBitmaps.
         let bitmap: ImageBitmap | undefined;
@@ -197,20 +200,36 @@ export default class WebSRRenderer{
             const resampled = this.resampleIfNeeded(src);
 
             if (this.isTiling()) {
-                await this.renderTiled(src, onTileProgress, resampled);
+                await this.renderTiled(src, onTileProgress, resampled, output);
             } else {
-                await this.renderSingle(src, onTileProgress, resampled);
+                await this.renderSingle(src, onTileProgress, resampled, output);
             }
 
             if (this.downscaleLayer) {
-                const canvasTexture = this.context.context.getCurrentTexture();
-                this.downscaleLayer.setOutput(canvasTexture);
+                this.downscaleLayer.setOutput(output ?? this.context.context.getCurrentTexture());
                 this.downscaleLayer.run();
             }
         } finally {
             bitmap?.close();
         }
 
+    }
+
+    // A wrong output texture would otherwise only show up as an asynchronous WebGPU validation
+    // error and an empty result.
+    private checkOutput(output: GPUTexture) {
+        const { width, height } = this.context.outputResolution;
+        if (output.width !== width || output.height !== height) {
+            throw new Error(`output texture is ${output.width}x${output.height}, expected ${width}x${height}`);
+        }
+        if (output.format !== this.context.outputFormat) {
+            throw new Error(`output texture is ${output.format}, expected ${this.context.outputFormat} (set the outputFormat option)`);
+        }
+        // Single frames are drawn into the output, tiles are copied into it.
+        const usage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST;
+        if ((output.usage & usage) !== usage) {
+            throw new Error("output texture needs RENDER_ATTACHMENT and COPY_DST usage");
+        }
     }
 
     private resampleIfNeeded(src: MediaSource): GPUTexture | undefined {
@@ -228,7 +247,7 @@ export default class WebSRRenderer{
         return this.resampleLayer;
     }
 
-    private async renderSingle(src: MediaSource, onTileProgress?: (done: number, total: number) => void, resampled?: GPUTexture) {
+    private async renderSingle(src: MediaSource, onTileProgress?: (done: number, total: number) => void, resampled?: GPUTexture, output?: GPUTexture) {
         let input: GPUTexture | GPUExternalTexture;
 
         if (resampled) {
@@ -239,16 +258,14 @@ export default class WebSRRenderer{
             const bitmap = isImageBitmap(src) ? src : await createImageBitmap(src as ImageBitmapSource);
             const width = getSourceWidth(src);
             const height = getSourceHeight(src);
-            this.context.device.queue.copyExternalImageToTexture({source: bitmap}, {texture: this.context.texture('input', {format: "rgba8unorm"})}, [width, height]);
+            this.context.device.queue.copyExternalImageToTexture({source: bitmap}, {texture: this.context.texture('input', {format: this.context.inputFormat})}, [width, height]);
             input = this.context.texture('input');
         }
 
         if (this.downscaleLayer) {
-            const output = this.context.texture('upscaled_intermediate');
-            await this.network.feedForward(input, output);
+            await this.network.feedForward(input, this.context.texture('upscaled_intermediate'));
         } else {
-            const output = this.context.context.getCurrentTexture();
-            await this.network.feedForward(input, output);
+            await this.network.feedForward(input, output ?? this.context.context.getCurrentTexture());
         }
 
         if (onTileProgress) {
@@ -259,7 +276,7 @@ export default class WebSRRenderer{
 
 
 
-    private async renderTiled(src: MediaSource, onTileProgress?: (done: number, total: number) => void, resampled?: GPUTexture) {
+    private async renderTiled(src: MediaSource, onTileProgress?: (done: number, total: number) => void, resampled?: GPUTexture, output?: GPUTexture) {
 
         const fullInput = resampled ?? await this.materializeInput(src);
 
@@ -270,7 +287,7 @@ export default class WebSRRenderer{
         // progress (and not already on the downscale path, which stitches to an
         // intermediate anyway), stitch to an offscreen texture and copy it to the
         // canvas once at the end, instead of stitching into the swapchain texture.
-        const deferCanvasCopy = !this.downscaleLayer && !!onTileProgress;
+        const deferCanvasCopy = !output && !this.downscaleLayer && !!onTileProgress;
 
         const stitchTarget = this.downscaleLayer
             ? this.context.texture('upscaled_intermediate')
@@ -278,18 +295,18 @@ export default class WebSRRenderer{
                 ? this.context.texture('stitched_output', {
                     width: this.context.canvasResolution.width * scale,
                     height: this.context.canvasResolution.height * scale,
-                    format: navigator.gpu.getPreferredCanvasFormat(),
+                    format: this.context.outputFormat,
                 })
-                : this.context.context.getCurrentTexture();
+                : output ?? this.context.context.getCurrentTexture();
 
         // tileInput/tileOutput are sized to processResolution, which includes the padding
-        const tileInput = this.context.texture('input', { format: 'rgba8unorm' });
+        const tileInput = this.context.texture('input', { format: this.context.inputFormat });
         const tileOutW = this.context.processResolution.width * scale;
         const tileOutH = this.context.processResolution.height * scale;
         const tileOutput = this.context.texture('tile_output', {
             width: tileOutW,
             height: tileOutH,
-            format: navigator.gpu.getPreferredCanvasFormat()
+            format: this.context.outputFormat
         });
 
         for (let tileIndex = 0; tileIndex < this.tiles.length; tileIndex++) {

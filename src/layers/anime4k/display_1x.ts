@@ -62,7 +62,7 @@ class DisplayLayer extends RenderLayer {
       
                         let bicubic = ${textureLoad};
                         
-                        return bicubic + inputBuffer0[i];
+                        return vec4f(bicubic.rgb + inputBuffer0[i].rgb, 1.0);
                     
                       }            
             `

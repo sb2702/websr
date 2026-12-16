@@ -182,7 +182,7 @@ Calibration is optional (without it the UNets use their training-average blend).
 
 | Option | Type | Required | Description |
 |---|---|---|---|
-| `canvas` | `HTMLCanvasElement \| OffscreenCanvas` | Yes | Output canvas. It is resized to the output resolution |
+| `canvas` | `HTMLCanvasElement \| OffscreenCanvas` | Unless every `render()` gets an `output` texture | Output canvas. It is resized to the output resolution |
 | `gpu` | `GPUDevice` | Yes | From `WebSR.initWebGPU()` |
 | `network_name` | `string` | Yes | See [Networks](#networks) |
 | `weights` | `object` | Yes | Parsed JSON, or the result of `WebSR.parseBinaryWeights()` |
@@ -191,13 +191,14 @@ Calibration is optional (without it the UNets use their training-average blend).
 | `inputScale` | `number` | No | Resample the source by `1/inputScale` on the GPU (antialiased bicubic) before the network, e.g. `2` runs a 1080p source at 960×540. The output defaults to the resampled size × scale; pass `outputResolution` to keep the original output size |
 | `tier` | `{tier, isMobile}` | No | GPU capability tier (e.g. from [detect-gpu](https://github.com/pmndrs/detect-gpu)). Sizes the tile memory budget: tier 0 ≈ 50 MB, 1 ≈ 100 MB (default), 2 ≈ 250 MB, 3 ≈ 1 GB of network buffers per tile. Mobile devices drop one tier |
 | `precision` | `'auto' \| 'f32' \| 'f16'` | No | Compute precision for `realesrgan/x4v3` and `websr/gan-*`. `'auto'` (default) uses f16 when the device has `shader-f16` (which `WebSR.initWebGPU()` requests) |
+| `outputFormat` | `'bgra8unorm' \| 'rgba8unorm' \| 'rgba16float'` | No | Format of the canvas or output texture. Defaults to the browser's preferred 8-bit canvas format. `'rgba16float'` keeps 16 bits per channel from source to output and doesn't clip values outside 0–1 |
 | `debug` | `boolean` | No | Debug mode (readable buffers) |
 
 #### Instance methods
 
 | Method | Description |
 |---|---|
-| `render(source, onTileProgress?)` | Upscale one frame/image to the canvas. If the source resolution changes, WebSR re-plans automatically. `onTileProgress(done, total)` fires as each tile finishes on the GPU (useful for large images) |
+| `render(source, options?)` | Upscale one frame/image to the canvas, or to `options.output` (see [below](#rendering-to-your-own-texture)). If the source resolution changes, WebSR re-plans automatically. `options.onTileProgress(done, total)` fires as each tile finishes on the GPU (useful for large images); you can also pass the function itself instead of `options` |
 | `switchNetwork(name, weights)` | Switch network at runtime (also before the first render) |
 | `setInputScale(k?)` | Change `inputScale`; applied on the next `render()` |
 | `setOutputResolution(res?)` | Change the output size; `undefined` restores the default |
@@ -210,6 +211,27 @@ Calibration is optional (without it the UNets use their training-average blend).
 |---|---|
 | `WebSR.initWebGPU()` | Returns a `GPUDevice` (with `shader-f16` when available), or `false` if WebGPU isn't supported |
 | `WebSR.parseBinaryWeights(buffer)` | Parse any binary weight file (A4K, X4V or UNT, detected from the file). `parseAnime4KWeights`, `parseX4VWeights` and `parseUNetWeights` parse one format each |
+
+#### Rendering to your own texture
+
+To add your own effect after upscaling, have WebSR write to a texture on the same `GPUDevice`, then sample it in your own pass. You don't need to give WebSR a canvas:
+
+```javascript
+const websr = new WebSR({ network_name: 'websr/cnn-s', weights, gpu, outputFormat: 'rgba16float' });
+
+const upscaled = gpu.createTexture({
+    size: [video.videoWidth * 2, video.videoHeight * 2],   // the output resolution
+    format: 'rgba16float',                                 // same as outputFormat
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING
+});
+
+await websr.render(video, { output: upscaled });
+// WebSR's work is already submitted: submit a pass that samples `upscaled` and draws to your canvas
+```
+
+The size, format and usage must match, otherwise `render()` throws. The texture holds what the canvas would: gamma-encoded RGB with alpha 1.
+
+With `outputFormat: 'rgba16float'` your effect gets more than 8 bits to work with, e.g. for SDR to HDR. To show values above 1 as HDR, configure your own canvas as `rgba16float` with `toneMapping: { mode: 'extended' }`. WebSR doesn't convert HDR video itself: the texture keeps whatever values the browser's video import produces, and the networks are trained on SDR.
 
 #### Tiling
 

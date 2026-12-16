@@ -9,7 +9,7 @@ import WebGPUContext from "../context";
 // 2× and beyond). Upscaling degrades to plain bicubic.
 //
 // Two render passes: horizontal (source → rgba16float, outW × srcH), then vertical
-// (→ rgba8unorm, outW × outH). VideoFrames / video elements are read as external
+// (→ the context's inputFormat, outW × outH). VideoFrames / video elements are read as external
 // textures (zero-copy, same colour conversion as the renderer's own path);
 // ImageBitmaps are copied in first. textureLoad throughout — no sampler, no flips.
 
@@ -94,7 +94,7 @@ export default class InputResampleLayer {
         return this.pipelines[key];
     }
 
-    /** Resample `source` (srcW × srcH) into an rgba8unorm texture of outW × outH and return it. */
+    /** Resample `source` (srcW × srcH) into a texture (the context's inputFormat) of outW × outH and return it. */
     run(source: VideoFrame | HTMLVideoElement | ImageBitmap, srcW: number, srcH: number, outW: number, outH: number): GPUTexture {
         const ctx = this.context;
         const device = this.device;
@@ -104,17 +104,17 @@ export default class InputResampleLayer {
         if (external) {
             input = device.importExternalTexture({ source: source as VideoFrame | HTMLVideoElement });
         } else {
-            input = ctx.texture(`resample_src_${srcW}x${srcH}`, { width: srcW, height: srcH, format: 'rgba8unorm' });
+            input = ctx.texture(`resample_src_${srcW}x${srcH}`, { width: srcW, height: srcH, format: ctx.inputFormat });
             device.queue.copyExternalImageToTexture({ source: source as ImageBitmap }, { texture: input }, [srcW, srcH]);
         }
 
         // Keyed by size: context.texture() caches by key, and the source size isn't fixed.
         const tmp = ctx.texture(`resample_tmp_${outW}x${srcH}`, { width: outW, height: srcH, format: 'rgba16float' });
-        const out = ctx.texture(`resample_out_${outW}x${outH}`, { width: outW, height: outH, format: 'rgba8unorm' });
+        const out = ctx.texture(`resample_out_${outW}x${outH}`, { width: outW, height: outH, format: ctx.inputFormat });
 
         const passes: [GPUExternalTexture | GPUTexture, GPUTexture, boolean, number, number, GPUTextureFormat][] = [
             [input, tmp, external, srcW, srcW / outW, 'rgba16float'],
-            [tmp, out, false, srcH, srcH / outH, 'rgba8unorm'],
+            [tmp, out, false, srcH, srcH / outH, ctx.inputFormat],
         ];
 
         const encoder = device.createCommandEncoder({ label: 'input-resample' });
